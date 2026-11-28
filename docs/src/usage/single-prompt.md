@@ -25,9 +25,13 @@ Both forms are equivalent. The bare prompt form is shorter and matches how most 
 
 ## Tool approval
 
-A single-prompt run approves every tool call without asking, with or without `-y`/`--yes`:
-there is no one to answer a `[y/N]` prompt, so every bash command and file write the model asks
-for runs. This holds for `-p`, `--prompt`, a bare `yoyo "..."` and `--print`. What still applies
+A single-prompt run approves tool calls without asking: there is no one to answer a `[y/N]`
+prompt, so bash commands and file writes the model asks for run. This holds for `-p`, `--prompt`,
+a bare `yoyo "..."` and `--print`. The one difference `-y`/`--yes` makes: a bash command the
+safety check would have asked about in the REPL (`rm -rf /home`, `git push --force`,
+`chmod -R 777`, ...) is **refused** without `--yes` and runs with it. The refusal names the
+warning and tells the model, and you, to rerun with `--yes`. See
+[the per-mode table](../troubleshooting/safety.md#warned-commands-when-nobody-can-answer). What still applies
 is your deny list (`--deny`, or `[permissions] deny` in `.yoyo.toml`), the built-in refusals no
 approval can override (such as `rm -rf /`), and `--allow-dir`/`--deny-dir` on the file tools.
 Before running it on a repository you don't trust, set a deny list or run it in a sandbox. See
@@ -83,6 +87,10 @@ yoyo -p "summarize this repo" --output-format json | jq -r .response
 If the run is interrupted with Ctrl+C (SIGINT), yoyo exits with code **130**, writes
 `(interrupted)` to stderr, and leaves whatever text was already streamed on stdout
 unchanged. A script can tell a cut-off answer from a complete one, which exits 0.
+With `--output-format json`, an interrupted run (SIGINT, SIGTERM, SIGHUP or SIGQUIT)
+still prints the envelope, with `"is_error": true` and the partial reply in `response`.
+With `--output-format stream-json`, the same signals end the event stream on yoagent's
+`agentEnd` (last assistant message `"stopReason": "aborted"`) and print `(interrupted)` on stderr.
 
 ## Exit codes
 
@@ -97,6 +105,12 @@ A script that reads only stdout cannot see where a reply ended, which is why a c
 limit nobody chose is a failure: the partial text would otherwise pass for the whole answer.
 The same codes apply to piped mode and to `--output-format json`; `--output-format stream-json`
 exits 0 or 1 by the same rules (it has no checkpoint code).
+
+If stdout itself cannot be written (for example `yoyo -p ... > out.txt` on a full disk), the
+answer is lost, so the run fails in every output format: stderr gets one
+`error writing to stdout: <os error>` line and the exit code is 1 (an already non-zero code is
+kept). A closed pipe is not such a failure: `yoyo -p ... | head -1` still ends quietly by
+SIGPIPE, like `cat`.
 
 With `--output-format json`, the result object says how the final reply ended in an
 `incomplete` field, so `jq .response` is not the only thing a script can read:

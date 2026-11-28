@@ -1,0 +1,732 @@
+//! Named sub-agent definition files (#1250, milestone 1 of 4): discover,
+//! validate and list. Nothing here becomes a prompt yet — that is milestone 2,
+//! together with the project-trust gate.
+//!
+//! The format is Claude Code's (<https://code.claude.com/docs/en/sub-agents>):
+//! a Markdown file whose first line is `---`, a YAML frontmatter block closed
+//! by `---`, then the body (the future system prompt). The frontmatter is read
+//! with `serde_yaml_ng` — the YAML crate yoagent already depends on — never by
+//! hand (#1184 is the lesson about hand-parsed config shapes).
+//!
+//! Where it looks: `.yoyo/agents/` and `.claude/agents/` in the cwd and in
+//! every parent up to and including the repo root (the nearest ancestor that
+//! holds `.git`, file or directory), as Claude Code does. With no `.git` above
+//! the cwd only the cwd is searched, so a stray `~/.claude/agents` is never
+//! read as project scope. The home directory is never a project ancestor: its
+//! dirs are user scope, `~/.yoyo/agents/` and `~/.claude/agents/`, searched
+//! last. Each agents dir is searched recursively, as Claude Code does, up to
+//! 8 levels of subfolders, never through a symlinked directory; a file's scope
+//! is its agents dir's, however deep it sits. Precedence on a duplicate
+//! `name`: the closest directory wins, `.yoyo` beats `.claude` within one
+//! directory, any project dir beats user, and within one agents dir the first
+//! file in sorted path order wins; the loser is listed as shadowed.
+
+use std::path::{Path, PathBuf};
+
+/// The frontmatter keys yoyo reads and acts on. `permissionMode` is acted on
+/// only for `plan` (see [`permission_mode_verdict`]).
+const KNOWN_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "tools",
+    "disallowedTools",
+    "model",
+    "maxTurns",
+];
+
+/// Every key in Claude Code's frontmatter table
+/// (<https://code.claude.com/docs/en/sub-agents>, read Day 273), each with one
+/// verdict in [`key_verdict`] (#1256). A key outside this list is not
+/// Claude Code's either and is ignored, as Claude Code ignores it.
+const CLAUDE_CODE_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "tools",
+    "disallowedTools",
+    "model",
+    "permissionMode",
+    "maxTurns",
+    "autoCompactWindow",
+    "skills",
+    "mcpServers",
+    "hooks",
+    "memory",
+    "background",
+    "omitClaudeMd",
+    "effort",
+    "isolation",
+    "color",
+    "initialPrompt",
+    "experimental",
+];
+
+/// What yoyo does with one frontmatter key (#1256).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyVerdict {
+    /// Read and acted on (`KNOWN_KEYS`).
+    Honoured,
+    /// `permissionMode: plan`: honoured as a read-only child.
+    ReadOnly,
+    /// Not acted on, and the child is no looser than the file asks without
+    /// it (or the key is not Claude Code's at all): listed as ignored.
+    Ignored,
+    /// The key restricts the child and yoyo cannot honour it: running the
+    /// agent without it would be looser than the file asks, so the
+    /// definition is not dispatchable. The reason names the key.
+    Refused(String),
+}
+
+/// `permissionMode`'s verdict. Only `plan` restricts in a way yoyo can
+/// honour. `default`/`manual` (prompt), `acceptEdits`, `auto` and
+/// `bypassPermissions` are ignored: a yoyo child already runs under the
+/// parent's permission rules (deny lists, directory restrictions, the
+/// confirm prompt on bash), so ignoring a value that would *loosen* that
+/// fails safe. `dontAsk` (auto-deny) would tighten it and is not implemented,
+/// and an unknown value fails closed: yoyo will not guess how much it limits.
+fn permission_mode_verdict(value: &serde_yaml_ng::Value) -> KeyVerdict {
+    match value {
+        serde_yaml_ng::Value::String(mode) => match mode.trim() {
+            "plan" => KeyVerdict::ReadOnly,
+            "default" | "manual" | "acceptEdits" | "auto" | "bypassPermissions" => {
+                KeyVerdict::Ignored
+            }
+            "dontAsk" => KeyVerdict::Refused(
+                "`permissionMode: dontAsk` auto-denies every call that would prompt, which yoyo's \
+                 sub-agents do not implement"
+                    .to_string(),
+            ),
+            other => KeyVerdict::Refused(format!(
+                "`permissionMode: {other}` is not a mode yoyo knows (Claude Code's are default, \
+                 manual, acceptEdits, auto, dontAsk, bypassPermissions and plan), so yoyo will not \
+                 guess how much it restricts"
+            )),
+        },
+        _ => KeyVerdict::Refused(
+            "`permissionMode` is not a string, so yoyo cannot tell how much it restricts"
+                .to_string(),
+        ),
+    }
+}
+
+/// One verdict per key (#1256): see [`KeyVerdict`].
+fn key_verdict(key: &str, value: &serde_yaml_ng::Value) -> KeyVerdict {
+    use serde_yaml_ng::Value;
+    let empty = match value {
+        Value::Null => true,
+        Value::Mapping(m) => m.is_empty(),
+        Value::Sequence(v) => v.is_empty(),
+        _ => false,
+    };
+    match key {
+        k if KNOWN_KEYS.contains(&k) => KeyVerdict::Honoured,
+        "permissionMode" => permission_mode_verdict(value),
+        // A hook the author wrote (e.g. a `PreToolUse` validator on Bash)
+        // would be dropped while the tool it guards runs.
+        "hooks" if !empty => KeyVerdict::Refused(
+            "`hooks` is set, and yoyo does not run an agent file's hooks, so a validator it \
+             defines would be dropped while the agent's tools run"
+                .to_string(),
+        ),
+        "isolation" if !empty => KeyVerdict::Refused(format!(
+            "`isolation: {}` asks for a separate git worktree, which yoyo does not implement, so \
+             the agent would work in your real tree",
+            serde_yaml_ng::to_string(value)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "?".to_string())
+        )),
+        // Everything else in Claude Code's table (`color`, `effort`,
+        // `background`, `skills`, `memory`, `omitClaudeMd`, `initialPrompt`,
+        // `autoCompactWindow`, `experimental`, an empty `hooks`/`isolation`,
+        // and `mcpServers` — a missing capability, not a missing guard).
+        k if CLAUDE_CODE_KEYS.contains(&k) => KeyVerdict::Ignored,
+        // Not Claude Code's key either: Claude Code ignores it too.
+        _ => KeyVerdict::Ignored,
+    }
+}
+
+/// The tools a plan-mode (read-only) child loses: the write tools
+/// `explore_agent` drops (`tools::READ_ONLY_CHILD_REMOVED_TOOLS`, read, not
+/// copied) plus `bash`. Claude Code's plan mode is read-only exploration;
+/// explore_agent keeps bash ("a narrowing, not a sandbox"), but a child yoyo
+/// cannot ask about a command in cannot tell a read-only command from a
+/// writing one, so plan fails closed and drops bash too.
+fn plan_mode_removed_tools() -> Vec<String> {
+    crate::tools::read_only_child_disallowed(&["bash".to_string()])
+}
+
+/// A definition's tool fields resolved against `available` (the real child
+/// set in production, `agent_tool_names::child_tool_names`), with
+/// `permissionMode: plan` applied as an intersection: it can only remove.
+/// The one resolution both the `yoyo agents` row and the `agent` tool read.
+pub fn resolve_def_tools(
+    def: &AgentDef,
+    available: &[&str],
+) -> crate::agent_tool_names::ToolResolution {
+    let mut r = crate::agent_tool_names::resolve_agent_tools(
+        def.tools.as_deref(),
+        def.disallowed_tools.as_deref().unwrap_or(&[]),
+        available,
+    );
+    if def.read_only {
+        let removed = plan_mode_removed_tools();
+        let explicit = def.tools.as_deref().unwrap_or(&[]);
+        let before = std::mem::take(&mut r.resolved);
+        for name in before {
+            if !removed.contains(&name) {
+                r.resolved.push(name);
+                continue;
+            }
+            // Name the entry as written when the file listed it.
+            for entry in explicit.iter().filter(|e| {
+                crate::agent_tool_names::resolve_agent_tools(
+                    Some(std::slice::from_ref(*e)),
+                    &[],
+                    available,
+                )
+                .resolved
+                .contains(&name)
+            }) {
+                r.unresolved.push(crate::agent_tool_names::Unresolved {
+                    field: "tools",
+                    entry: entry.clone(),
+                    reason: format!("{name} removed by permissionMode: plan (read-only)"),
+                });
+            }
+        }
+        if def.tools.is_some() {
+            r.usable = !r.resolved.is_empty();
+        }
+    }
+    r
+}
+
+/// Longest `name` accepted.
+const MAX_NAME_CHARS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentScope {
+    Project,
+    User,
+}
+
+impl AgentScope {
+    fn label(self) -> &'static str {
+        match self {
+            AgentScope::Project => "project",
+            AgentScope::User => "user",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentDef {
+    pub name: String,
+    pub description: String,
+    pub tools: Option<Vec<String>>,
+    pub disallowed_tools: Option<Vec<String>>,
+    pub model: Option<String>,
+    pub max_turns: Option<u32>,
+    pub body: String,
+    pub path: PathBuf,
+    pub scope: AgentScope,
+    /// Keys yoyo does not act on and may safely ignore (shown as ignored).
+    pub ignored_keys: Vec<String>,
+    /// `permissionMode: plan`: the child gets no write tool and no bash
+    /// ([`resolve_def_tools`]).
+    pub read_only: bool,
+    /// Set when a restricting key yoyo cannot honour is present: the
+    /// definition is listed as not usable and never dispatched. Names the key.
+    pub refusal: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skipped {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shadowed {
+    pub def: AgentDef,
+    pub by: PathBuf,
+}
+
+#[derive(Debug, Default)]
+pub struct Discovery {
+    pub agents: Vec<AgentDef>,
+    pub skipped: Vec<Skipped>,
+    pub shadowed: Vec<Shadowed>,
+    /// Every directory looked in, in precedence order (missing ones included).
+    pub searched: Vec<PathBuf>,
+    /// True when no home directory was available, so user dirs were not searched.
+    pub home_missing: bool,
+    /// The nearest ancestor of the start dir holding `.git`; `None` means only
+    /// the start dir was searched as project scope.
+    pub repo_root: Option<PathBuf>,
+}
+
+/// Split `text` into (frontmatter, body) without byte indexing: the first
+/// line must be `---`, and the block ends at the next line that is `---`.
+fn split_frontmatter(text: &str) -> Result<(String, String), String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.split_inclusive('\n');
+    match lines.next() {
+        Some(first) if first.trim_end() == "---" => {}
+        _ => return Err("first line is not `---` (no YAML frontmatter)".to_string()),
+    }
+    let mut frontmatter = String::new();
+    for line in lines.by_ref() {
+        if line.trim_end() == "---" {
+            let body: String = lines.collect();
+            return Ok((frontmatter, body));
+        }
+        frontmatter.push_str(line);
+    }
+    Err("frontmatter is not closed (no second `---` line)".to_string())
+}
+
+/// A string field, or a comma-separated string / YAML list of strings.
+fn tool_list(value: &serde_yaml_ng::Value, key: &str) -> Result<Vec<String>, String> {
+    use serde_yaml_ng::Value;
+    match value {
+        Value::String(s) => Ok(s
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect()),
+        Value::Sequence(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(s) => Ok(s.trim().to_string()),
+                _ => Err(format!("`{key}` list entries must be strings")),
+            })
+            .collect(),
+        _ => Err(format!(
+            "`{key}` must be a comma-separated string or a list"
+        )),
+    }
+}
+
+fn name_problem(name: &str) -> Option<String> {
+    if name.trim().is_empty() {
+        return Some("`name` is empty".to_string());
+    }
+    if name.starts_with('-') {
+        return Some(format!("`name` {name:?} starts with `-`"));
+    }
+    if name.contains(':') {
+        return Some(format!(
+            "`name` {name:?} contains `:`, which Claude Code reserves for plugin agents"
+        ));
+    }
+    let chars = name.chars().count();
+    if chars > MAX_NAME_CHARS {
+        return Some(format!(
+            "`name` is {chars} characters (the limit is {MAX_NAME_CHARS})"
+        ));
+    }
+    None
+}
+
+/// Parse one agent file. `Err` carries the one-line reason the listing prints.
+pub fn parse_agent_file(text: &str, path: &Path, scope: AgentScope) -> Result<AgentDef, String> {
+    use serde_yaml_ng::Value;
+    let (frontmatter, body) = split_frontmatter(text)?;
+    // A leading newline makes the parser's line numbers file line numbers
+    // (the frontmatter starts on line 2, after the opening `---`).
+    let parsed: Value = serde_yaml_ng::from_str(&format!("\n{frontmatter}"))
+        .map_err(|e| format!("frontmatter is not valid YAML: {e}"))?;
+    let map = match parsed {
+        Value::Mapping(m) => m,
+        Value::Null => serde_yaml_ng::Mapping::new(),
+        _ => return Err("frontmatter is not a `key: value` mapping".to_string()),
+    };
+    let get = |key: &str| map.get(key);
+    let string_field = |key: &str| -> Result<Option<String>, String> {
+        match get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("`{key}` must be a string")),
+        }
+    };
+    let name = string_field("name")?.ok_or_else(|| "no `name`".to_string())?;
+    if let Some(problem) = name_problem(&name) {
+        return Err(problem);
+    }
+    let description = match string_field("description")? {
+        Some(d) if !d.trim().is_empty() => d,
+        _ => return Err(format!("`name` {name:?} has no `description`")),
+    };
+    let tools = get("tools").map(|v| tool_list(v, "tools")).transpose()?;
+    let disallowed_tools = get("disallowedTools")
+        .map(|v| tool_list(v, "disallowedTools"))
+        .transpose()?;
+    let model = string_field("model")?;
+    let max_turns = match get("maxTurns") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(
+            // 0 is rejected too: a cap of no turns is not a cap the user
+            // meant, and skipping beats silently running with the default.
+            n.as_u64()
+                .filter(|&n| n > 0)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("`maxTurns` {n} is not a positive whole number"))?,
+        ),
+        Some(_) => return Err("`maxTurns` must be a whole number".to_string()),
+    };
+    let mut ignored_keys = Vec::new();
+    let mut read_only = false;
+    let mut refusals = Vec::new();
+    for (k, v) in &map {
+        let key = match k {
+            Value::String(s) => s.clone(),
+            other => serde_yaml_ng::to_string(other)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "?".to_string()),
+        };
+        match key_verdict(&key, v) {
+            KeyVerdict::Honoured => {}
+            KeyVerdict::ReadOnly => read_only = true,
+            KeyVerdict::Ignored => ignored_keys.push(key),
+            KeyVerdict::Refused(reason) => refusals.push(reason),
+        }
+    }
+    let refusal = (!refusals.is_empty()).then(|| refusals.join("; "));
+    Ok(AgentDef {
+        name,
+        description,
+        tools,
+        disallowed_tools,
+        model,
+        max_turns,
+        body: body.trim().to_string(),
+        path: path.to_path_buf(),
+        scope,
+        ignored_keys,
+        read_only,
+        refusal,
+    })
+}
+
+/// The project directories, closest first: `start` and each ancestor up to and
+/// including the nearest one holding `.git` (a file in a worktree or
+/// submodule, a directory otherwise). No `.git` anywhere above → `start` only,
+/// never a walk to `/`. A home directory met as a strict ancestor is left out:
+/// its dirs are user scope and are searched as such. Returns the dirs and the
+/// repo root, if one was found.
+fn project_walk(start: &Path, home: Option<&Path>) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let Some(root) = start.ancestors().find(|a| a.join(".git").exists()) else {
+        return (vec![start.to_path_buf()], None);
+    };
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let home = home.map(canonical);
+    let mut dirs = Vec::new();
+    for dir in start.ancestors() {
+        let is_home = home.as_ref().is_some_and(|h| *h == canonical(dir));
+        if dir == start || !is_home {
+            dirs.push(dir.to_path_buf());
+        }
+        if dir == root {
+            break;
+        }
+    }
+    (dirs, Some(root.to_path_buf()))
+}
+
+/// Every agent directory, in precedence order: `.yoyo` then `.claude` for each
+/// project dir (closest first), then the two under home.
+fn agent_dirs(project_dirs: &[PathBuf], home: Option<&Path>) -> Vec<(PathBuf, AgentScope)> {
+    let mut dirs = Vec::new();
+    for dir in project_dirs {
+        dirs.push((dir.join(".yoyo/agents"), AgentScope::Project));
+        dirs.push((dir.join(".claude/agents"), AgentScope::Project));
+    }
+    if let Some(home) = home {
+        dirs.push((home.join(".yoyo/agents"), AgentScope::User));
+        dirs.push((home.join(".claude/agents"), AgentScope::User));
+    }
+    dirs
+}
+
+/// How many directory levels below an agents dir are searched (Claude Code
+/// scans recursively; yoyo bounds it). A deeper directory is reported as
+/// skipped, never silently dropped.
+const MAX_AGENT_DIR_DEPTH: usize = 8;
+
+/// Collect the `*.md` files under `dir` (at `depth` levels below the agents
+/// dir) in sorted path order: entries are sorted per directory and visited
+/// depth-first, which is component-wise path order, so results — and so the
+/// winner of a duplicate `name` — never depend on `read_dir` order.
+///
+/// Directories: a real subdirectory is descended into up to
+/// [`MAX_AGENT_DIR_DEPTH`]; a *symlinked* directory is never followed (it can
+/// loop, and a link pointing outside the folder is not something the user put
+/// there) and is reported as skipped. The agents dir itself may be a symlink
+/// (e.g. `~/.claude/agents` into a dotfiles repo) and is read, as before.
+/// Files: unchanged from the non-recursive scan — any entry ending in `.md`
+/// for which `Path::is_file` holds, which follows symlinks, so a symlinked
+/// `.md` file is still read and a dangling link is ignored.
+fn walk_agent_dir(dir: &Path, depth: usize, found: &mut Vec<Result<PathBuf, Skipped>>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A missing agents dir is the common case, not a problem to report.
+        Err(e) if depth == 0 && e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            found.push(Err(Skipped {
+                path: dir.to_path_buf(),
+                reason: format!("could not read directory: {e}"),
+            }));
+            return;
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for path in paths {
+        let is_link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        if path.is_dir() {
+            if is_link {
+                found.push(Err(Skipped {
+                    path,
+                    reason: "symlinked directory: not followed (yoyo only searches folders inside the agents directory)".to_string(),
+                }));
+            } else if depth + 1 > MAX_AGENT_DIR_DEPTH {
+                found.push(Err(Skipped {
+                    path,
+                    reason: format!(
+                        "directory is more than {MAX_AGENT_DIR_DEPTH} levels below the agents directory: not searched"
+                    ),
+                }));
+            } else {
+                walk_agent_dir(&path, depth + 1, found);
+            }
+        } else if path.extension().is_some_and(|x| x == "md") && path.is_file() {
+            found.push(Ok(path));
+        }
+    }
+}
+
+/// Discover every `*.md` file in the agent dirs and their subfolders (see
+/// [`walk_agent_dir`] for the depth bound and symlinks), walking up
+/// from `start` (see [`project_walk`]). Takes the start dir and home as
+/// parameters so tests never read the real cwd or home.
+pub fn discover_agent_defs(start: &Path, home: Option<&Path>) -> Discovery {
+    let (project_dirs, repo_root) = project_walk(start, home);
+    let mut out = Discovery {
+        home_missing: home.is_none(),
+        repo_root,
+        ..Discovery::default()
+    };
+    let mut scanned: Vec<PathBuf> = Vec::new();
+    for (dir, scope) in agent_dirs(&project_dirs, home) {
+        out.searched.push(dir.clone());
+        // Running from $HOME makes a project dir and a user dir the same
+        // directory; scan it once (as the project scope) instead of having
+        // every file shadow itself.
+        let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if scanned.contains(&canonical) {
+            continue;
+        }
+        scanned.push(canonical);
+        let mut found = Vec::new();
+        walk_agent_dir(&dir, 0, &mut found);
+        for entry in found {
+            let path = match entry {
+                Ok(path) => path,
+                Err(skip) => {
+                    out.skipped.push(skip);
+                    continue;
+                }
+            };
+            let parsed = std::fs::read_to_string(&path)
+                .map_err(|e| format!("could not read: {e}"))
+                .and_then(|text| parse_agent_file(&text, &path, scope));
+            match parsed {
+                Err(reason) => out.skipped.push(Skipped { path, reason }),
+                Ok(def) => match out.agents.iter().find(|a| a.name == def.name) {
+                    Some(winner) => {
+                        let by = winner.path.clone();
+                        out.shadowed.push(Shadowed { def, by });
+                    }
+                    None => out.agents.push(def),
+                },
+            }
+        }
+    }
+    out
+}
+
+/// What a named agent's `model:` is resolved against (#1250 milestone 3):
+/// the session's provider, main model and `sub_agent_model`.
+pub struct RunModels {
+    pub provider: String,
+    pub main_model: String,
+    pub sub_agent_model: Option<String>,
+}
+
+/// One listing line block for a loaded agent.
+pub fn render_agent(def: &AgentDef, models: &RunModels) -> String {
+    let mut s = format!(
+        "  {}  [{}] {}\n    {}\n",
+        def.name,
+        def.scope.label(),
+        def.path.display(),
+        def.description.trim()
+    );
+    let join = |v: &[String]| {
+        if v.is_empty() {
+            "(none listed)".to_string()
+        } else {
+            v.join(", ")
+        }
+    };
+    let mut details = Vec::new();
+    // The tool fields as yoyo resolves them against a sub-agent child's real
+    // tool set, not the raw strings: `tools: Read` printed verbatim read as if
+    // yoyo understood it.
+    let mut tool_notes = Vec::new();
+    if let Some(reason) = &def.refusal {
+        tool_notes.push(format!("not usable: {reason}"));
+    }
+    if def.read_only {
+        details.push("permission: plan (read-only)".to_string());
+    }
+    if def.tools.is_some() || def.disallowed_tools.is_some() || def.read_only {
+        let available = crate::agent_tool_names::child_tool_names();
+        let r = resolve_def_tools(def, &available);
+        if r.usable {
+            details.push(format!("tools: {}", join(&r.resolved)));
+        }
+        if let Some(t) = &def.disallowed_tools {
+            details.push(format!("disallowedTools: {}", join(t)));
+        }
+        if !r.unresolved.is_empty() {
+            let entries: Vec<String> = r
+                .unresolved
+                .iter()
+                .map(|u| {
+                    let field = if u.field == "tools" {
+                        String::new()
+                    } else {
+                        format!("{} ", u.field)
+                    };
+                    format!("{field}{} ({})", u.entry, u.reason)
+                })
+                .collect();
+            tool_notes.push(format!("unresolved: {}", entries.join(", ")));
+        }
+        for entry in &r.whole_tool_removals {
+            tool_notes.push(format!(
+                "note: disallowedTools {entry} removes the whole tool (yoyo has no per-command rule for sub-agents)"
+            ));
+        }
+        if !r.usable {
+            tool_notes.push(format!(
+                "not usable: none of tools [{}] resolves to a yoyo sub-agent tool",
+                def.tools.as_deref().unwrap_or(&[]).join(", ")
+            ));
+        }
+    }
+    if let Some(m) = &def.model {
+        // The same resolution the `agent` tool runs the child on (#1250
+        // milestone 3), so this row cannot disagree with the dispatch.
+        let c = crate::agent_dispatch::choose_agent_model(
+            Some(m),
+            &models.provider,
+            &models.main_model,
+            models.sub_agent_model.as_deref(),
+        );
+        details.push(match c.fallback_reason {
+            Some(reason) => format!("model: {m} (falls back to {}: {reason})", c.model),
+            None if c.model == m.trim() => format!("model: {m}"),
+            None => format!("model: {m} → {}", c.model),
+        });
+    }
+    if let Some(n) = def.max_turns {
+        details.push(format!("maxTurns: {n}"));
+    }
+    if !details.is_empty() {
+        s.push_str(&format!("    {}\n", details.join(" · ")));
+    }
+    for note in &tool_notes {
+        s.push_str(&format!("    {note}\n"));
+    }
+    if !def.ignored_keys.is_empty() {
+        s.push_str(&format!(
+            "    ignored keys: {}\n",
+            def.ignored_keys.join(", ")
+        ));
+    }
+    s
+}
+
+/// One listing line for a skipped file.
+pub fn render_skipped(skip: &Skipped) -> String {
+    format!("  {}: {}\n", skip.path.display(), skip.reason)
+}
+
+/// The whole `yoyo agents` output.
+pub fn render_agents_listing(d: &Discovery, models: &RunModels) -> String {
+    let mut s = String::new();
+    let looked_in = |s: &mut String| {
+        s.push_str(&format!(
+            "Looked in (closest first, subfolders up to {MAX_AGENT_DIR_DEPTH} levels deep):\n"
+        ));
+        for dir in &d.searched {
+            s.push_str(&format!("  {}\n", dir.display()));
+        }
+        if d.repo_root.is_none() {
+            s.push_str("  (no `.git` in the cwd or above it: parent directories not searched)\n");
+        }
+        if d.home_missing {
+            s.push_str("  (no home directory: ~/.yoyo/agents and ~/.claude/agents not searched)\n");
+        }
+    };
+    if d.agents.is_empty() && d.skipped.is_empty() && d.shadowed.is_empty() {
+        s.push_str("No named sub-agent files found.\n");
+        looked_in(&mut s);
+        return s;
+    }
+    s.push_str("Named sub-agents (the model can delegate to these with the agent tool; project-scope ones only with --trust-project; none marked not usable)\n");
+    if d.agents.is_empty() {
+        s.push_str("\nNo valid agent files.\n");
+    } else {
+        s.push('\n');
+        for def in &d.agents {
+            s.push_str(&render_agent(def, models));
+        }
+    }
+    if !d.shadowed.is_empty() {
+        s.push_str("\nShadowed:\n");
+        for sh in &d.shadowed {
+            s.push_str(&format!(
+                "  {}  {}  shadowed by {}\n",
+                sh.def.name,
+                sh.def.path.display(),
+                sh.by.display()
+            ));
+        }
+    }
+    if !d.skipped.is_empty() {
+        s.push_str("\nSkipped:\n");
+        for skip in &d.skipped {
+            s.push_str(&render_skipped(skip));
+        }
+    }
+    s.push('\n');
+    looked_in(&mut s);
+    s
+}
+
+/// `yoyo agents`: list what was found from the cwd up to the repo root, and
+/// under the home dir.
+pub fn handle_agents_command(models: &RunModels) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let home = crate::config::home_dir();
+    let d = discover_agent_defs(&cwd, home.as_deref());
+    print!("{}", render_agents_listing(&d, models));
+}
+
+#[cfg(test)]
+#[path = "agent_defs_tests.rs"]
+mod agent_defs_tests;

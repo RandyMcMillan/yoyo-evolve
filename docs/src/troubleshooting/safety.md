@@ -106,8 +106,26 @@ Since Day 262 the quoted words of a command that is only `echo` or
 bodies inside are still checked (`echo "x $(kill -9 1)"` asks). This
 applies only to a bare `echo`/`printf` statement: piped onward
 (`echo "..." | sh`), redirected, or behind a wrapper such as `sudo`, the
-text is still checked as a command. Quoted mentions in other commands
-(`git commit -m "kill -9 1 at $(date)"`) can still ask (#1210).
+text is still checked as a command.
+Since Day 266 the same holds for a commit or issue message: the value of
+`git commit -m` (also `--message`, `--message=...`, glued `-m"..."`,
+clusters such as `-am`, and after `git -C dir` / `git -c k=v`) and of
+`gh issue|pr|release --body`/`-b`/`--title`/`-t` is a mention, so
+`git commit -m "kill -9 1 at $(date)"` runs without asking. `$( )`
+bodies inside the message are still checked (`git commit -m "x $(kill -9 1)"`
+asks), and so is every other argument and every other command in the
+line. Only `git` and `gh` spelled exactly, as a statement of their own or
+in a `&&`/`||`/`;` list, count: piped onward, behind `sudo`, as
+`git merge -m`, `git commit -F`, `gh api -f body=...` or a gh extension,
+the text is still checked as a command. Quoted text inside an
+interpreter body (`python3 -c "print('kill -9 1')"`, `node -e`) can
+still ask, because yoyo can't tell a string literal there from code that
+runs (#1222). The hard block on root deletes, which no confirmation
+or `--yes` overrides ([Permissions](../configuration/permissions.md)),
+is a separate check; since Day 266 it also lets a quoted root-delete
+mention through when the command contains a `$( )` elsewhere
+(`git commit -m "fix rm -rf / at $(date)"`), while a `$( )` or backtick
+body that runs one (`echo "x $(rm -rf /)"`) is still blocked (#1223).
 Since Day 263 the body of `bash -c "..."` / `sh -c '...'` (also `zsh`,
 `dash`, `ksh`, flag clusters such as `-lc`, and behind `sudo`/`env`) is
 checked like the command it runs when it is a literal string, so
@@ -134,6 +152,94 @@ The escape hatch is the guarded-expansion idiom: `${VAR:?}` (or
 unset, so `rm -rf "${BUILD_DIR:?}/build"` passes this check — the
 expansion can never silently widen the blast radius. Existing
 destructive-pattern rules still apply on top.
+
+Since Day 267 a recursive `rm` (`-r`, `-R`, `--recursive`, with or
+without `-f`, behind `sudo` too) also asks when its target is a
+**top-level folder** (any one-component absolute path: `/home`,
+`/Users`, `/root`, `/mnt`, `/media`, `/tmp`, `/data`, with or without a
+trailing `/` or `/*`) or **the working folder** spelled as `./`, `$PWD`,
+`${PWD}`, `$(pwd)` or `` `pwd` `` (quoted or not), the same way
+`rm -rf .` always has. Deeper paths such as `rm -rf /tmp/x` or
+`rm -rf ./target` don't ask, and a path that belongs to a later command
+(`rm -rf build && cd /app`) or to a redirect (`> /out.log`) doesn't
+count. Since Day 268 the **parent folder** asks however it is spelled
+(`..`, `../`, `./..`, `build/../..`, `${PWD:?}/..`, `"$(pwd)/.."`), as do
+folders above it (`../..`), `build/..` (the working folder) and a glob
+into the parent, `rm -rf ../*`. That last one matters most: GNU and
+BusyBox `rm` refuse an operand ending in `..` themselves, but they do run
+`../*`, which deletes the working folder along with its siblings. The
+path is read as text, not resolved on disk (a symlinked `build` is taken
+at face value), and a real name left after the `..`s (`../sibling`,
+`build/../dist`, `../*.log`) doesn't ask. Since Day 271 the working
+folder spelled as its **absolute path** asks too: run from
+`/home/me/proj`, `rm -rf /home/me/proj` (or `/home/me/proj/`,
+`/home/me/proj/*`) asks as the working folder, and `rm -rf /home/me` asks
+as a folder holding it. Paths are compared part by part, so
+`rm -rf /home/me/proj/target`, `/home/me/other` and `/home/me/proj-old`
+don't ask. A symlink on the way is followed (`rm -rf /tmp/link/` with
+`link -> /home/me/proj` asks), but a bare `rm -rf /tmp/link` doesn't,
+because that removes the link and not the folder. The working folder is
+the one the command runs in (a `/spawn` worker's own folder for its
+commands, including its sub-agents' commands since #1245), not one a `cd` earlier in the same command moves to:
+`cd /x && rm -rf /home/me/proj` still asks.
+Since Day 269 `..` is resolved the same way on **absolute and home
+paths** (`~`, `$HOME`, `${HOME}`): `rm -rf /tmp/../*` is `rm -rf /*` and
+is hard-blocked like it, `rm -rf /tmp/..` is `/`, `rm -rf ~/x/..` is
+`~`, `rm -rf /tmp/x/../../home` asks as the top-level folder `/home`, and
+`rm -rf ~/../*` or `$HOME/../*` asks as every home folder. A path that
+stays below a top-level folder (`/tmp/x/../y`, `~/proj/../proj2/target`)
+still doesn't ask. Since Day 270 a `..` after a symlink is judged on
+where the symlink points, so `rm -rf /tmp/link/../*` with `link -> /` is
+hard-blocked like `rm -rf /*`, and `~/..` uses your real `$HOME`, so for
+root (`HOME=/root`) `rm -rf ~/../*` counts as `/*`. The link is looked up
+when yoyo checks the command; one that changes between the check and the
+run is not caught.
+Like every warning on this page, it is a confirmation prompt, and what
+happens where nobody can answer one depends on how the run was started
+(see the table below). Only the hard block on `/`, `~` and `$HOME`
+stops a command on every row.
+
+Since Day 268 `PWD` is not treated as a possibly-empty variable when it
+is followed by a path under it: `rm -rf "$PWD/target"` or
+`rm -rf "${PWD}/build/out"` doesn't ask, because bash and dash set `PWD`
+to the working folder at startup. `$PWD` on its own (or `$PWD/`, `$PWD/*`)
+still asks as the working folder, `$PWD/..` and `$PWD/.` still ask (as the
+parent and the working folder), a
+second variable (`"$PWD/$X"`) is still flagged by name, and a command that
+names `PWD` other than to read it (`unset PWD`, `PWD=`, `local PWD`) keeps
+the empty-variable rule for `$PWD`.
+
+## Warned commands when nobody can answer
+
+Every warning on this page asks in the REPL. In a run with no terminal to
+ask on, the answer depends on whether you chose to skip the question:
+
+| how the run was started | a warned command |
+|---|---|
+| REPL on a terminal, no `--yes` | asks you |
+| `--yes` / `-y`, with or without `-p` | runs without asking |
+| a prompt on the command line (`-p`, `--prompt`, a bare `yoyo "..."`, also with `--print`) and no `--yes` | **refused** |
+| piped stdin (`echo "..." \| yoyo`), no prompt flag, no `--yes` | runs without asking |
+
+The refusal names the warning and the remedy, and goes back to the model
+as the tool's result, so the run carries on without that command:
+
+```text
+Command needs user confirmation that this run cannot obtain: Recursive
+permission change: 'chmod -R 777' makes everything world-writable Nobody
+can answer a confirmation prompt in this run (a prompt given on the
+command line without --yes), so it was not run. To let commands like this
+run without asking, rerun with --yes.
+```
+
+`--yes` is a choice you made: skip every question. A `-p` run without it
+never made that choice; yoyo only skips the prompts because there is
+nobody to show them to, so a command it would have asked about is refused
+instead (since Day 268, #1231; before that it ran). Sub-agents in such a
+run refuse the same commands with the same text. Piped stdin without a
+prompt flag still runs them, as it always has. The hard deny list and your
+own `deny` rules apply before any of this, on every row, `--yes` included.
+An `allow` rule does not turn a refusal into a run.
 
 ## Restricting a session with `--restricted`
 
@@ -294,6 +400,18 @@ To use the project's URL, re-run with `--trust-project`, or pass
 `.yoyo.toml` is present; a project `.yoyo.toml` replaces the user-level
 file entirely, so inside such a repository use the flag. `yoyo review`
 applies the same rule.
+
+When a trusted run does use the project's `base_url`, yoyo prints one line
+to stderr on every run, for example `note: requests for custom (with your API
+key) go to https://proxy.example:8443, set by base_url in
+/path/to/.yoyo.toml`. Only the scheme, host and port are shown, never a
+username, password, path or query, because those can carry a token. The line
+is printed under `--quiet` too, and never to stdout. Trust is still granted
+per directory and is not asked again when the file changes: if a `git pull`
+changes `base_url` in a directory you already trusted, the new host is
+named on the next run, not re-asked, and that first run's requests have
+already gone to it. Nothing is printed for `--base-url` or for a `base_url`
+in your own user-level config, since you chose those yourself.
 
 ## What happens in practice
 

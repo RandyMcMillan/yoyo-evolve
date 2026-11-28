@@ -28,6 +28,8 @@ pub use interrupt::{
     was_interrupted,
 };
 pub use output_limit::{incomplete_forces_failure, incomplete_json, Incomplete};
+pub use sigterm::mark_json_envelope;
+mod stream_aborted_text;
 mod stream_external_servers;
 #[cfg(test)]
 mod stream_json_retry_tests;
@@ -150,7 +152,7 @@ fn write_chrome(s: &str) {
         let _ = io::stderr().write_all(s.as_bytes());
     } else {
         let s = crate::stream_leading_blank::filter_stdout(s);
-        let _ = io::stdout().write_all(s.as_bytes());
+        crate::stdout_write::note(io::stdout().write_all(s.as_bytes()));
     }
 }
 
@@ -160,7 +162,7 @@ fn write_stream_text_with(reserved: bool, s: &str, out: &mut impl Write) -> bool
     if reserved {
         return false;
     }
-    out.write_all(s.as_bytes()).is_ok()
+    crate::stdout_write::note(out.write_all(s.as_bytes()))
 }
 
 /// Outcome of a prompt execution, including the text response and any tool error.
@@ -1104,7 +1106,7 @@ async fn handle_prompt_events(
     // #991: a single-shot run writing to a pipe reads through yoagent's
     // retry_safe filter; everything else (TTY, REPL, --print/json) is unchanged.
     let mut gate = retry_safe_pipe::RetrySafeGate::new(retry_safe_pipe::retry_safe_pipe_live());
-    let mut term = sigterm::listen(gate.is_filtering());
+    let mut term = sigterm::listen(sigterm::wants_listener(gate.is_filtering()));
 
     loop {
         tokio::select! {
@@ -1229,7 +1231,7 @@ async fn handle_prompt_events(
                 return interrupt::finish_interrupted_turn(state, &mut gate, agent);
             }
             // #1015/#1016: SIGTERM (what `timeout` sends), SIGHUP or SIGQUIT flushes the same way;
-            // armed only when the gate holds text, else it never resolves.
+            // armed when the gate holds text or a json envelope follows (#1221), else never resolves.
             _ = sigterm::recv(&mut term) => {
                 return interrupt::finish_interrupted_turn(state, &mut gate, agent);
             }
@@ -1994,15 +1996,18 @@ async fn handle_stream_json_events(
     // empty audit log. Keyed by tool_call_id, same shape as the display path's
     // `PromptEventState::audit_inflight`.
     let mut audit_inflight: HashMap<String, (String, serde_json::Value, Instant)> = HashMap::new();
-
+    // #1221: SIGTERM/SIGHUP/SIGQUIT or Ctrl+C aborts, then drains to yoagent's `agentEnd`.
+    let mut drain = sigterm::Drain::for_stream_json();
+    let mut aborted_text = stream_aborted_text::AbortedTextFill::default(); // #1228
     loop {
         tokio::select! {
             event = rx.recv() => {
                 let Some(event) = event else { break };
-                // Emit the raw yoagent AgentEvent as NDJSON, full-fidelity — this is
+                // Emit the AgentEvent as NDJSON (#1228: an aborted empty message is filled) — this is
                 // the wire contract. Serialize a reference so we keep ownership for the
                 // bookkeeping match below (AgentEvent's serde shape is the source of truth).
-                emit_agent_event(&event);
+                aborted_text.observe(&event);
+                emit_agent_event(&aborted_text.fill(&event));
                 match &event {
                     AgentEvent::ToolExecutionStart { tool_call_id, tool_name, args } => {
                         // #786: record write_file / edit_file through the same
@@ -2144,12 +2149,12 @@ async fn handle_stream_json_events(
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                agent.abort();
                 // #1219: record it, so `-o` keeps the old file (the partial
                 // reply is not a final answer) and the run exits 130 (#993).
                 interrupt::INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
-                break;
+                if drain.started() { break } else { drain.start(agent) } // 2nd Ctrl+C: stop waiting
             }
+            signal = drain.wait() => if signal { drain.start(agent) } else { break },
         }
     }
 

@@ -63,12 +63,14 @@ pub(crate) fn tree_refusal(cmd: &str, check: &dyn Fn(&str) -> Option<String>) ->
             // is read quote-stripped and its argv re-spelling is not checked;
             // the commands inside its `$(…)`/backticks are nodes walked next.
             let print = is_print_command(node, cmd);
+            // #1210: a git commit / gh message value is a mention the same way.
+            let said = message_value_ranges(node, cmd);
             let text = match print {
                 true => crate::safety::strip_quoted_regions(text),
-                false => text.to_string(),
+                false => blank_mentions(cmd, node.start_byte(), node.end_byte(), &said),
             };
             found = check(&text)
-                .or_else(|| match argv_text(node, cmd) {
+                .or_else(|| match argv_text(node, cmd, &said) {
                     Ok(Some(argv)) if !print => check(&argv),
                     Ok(_) => None,
                     Err(why) => Some(why),
@@ -98,6 +100,131 @@ fn is_print_command(node: tree_sitter::Node, src: &str) -> bool {
             .child_by_field_name("name")
             .and_then(|n| n.utf8_text(src.as_bytes()).ok())
             .is_some_and(|name| PRINT_ONLY_COMMANDS.contains(&name))
+}
+
+/// What `analyze_bash_command`'s raw-text pass reads. A lone `echo`/`printf`
+/// (#1196) is read quote-stripped (`stripped`); otherwise `cmd` with the
+/// quoted text of each git commit / gh message value blanked (#1210), whose
+/// `$(…)`/backtick bodies stay. A parse issue leaves `cmd` as it is.
+pub(crate) fn raw_pass_text(cmd: &str, stripped: &str) -> String {
+    if lone_print_command(cmd) {
+        return stripped.to_string();
+    }
+    let mut said = Vec::new();
+    let _ = walk_nodes(cmd, &["command"], &mut |_, node| {
+        said.extend(message_value_ranges(node, cmd))
+    });
+    blank_mentions(cmd, 0, cmd.len(), &said)
+}
+
+/// `src[from..to]` with each range in `said` (sorted, inside it) read
+/// quote-stripped: quoted literal text becomes blanks, substitutions stay.
+fn blank_mentions(src: &str, from: usize, to: usize, said: &[(usize, usize)]) -> String {
+    let mut out = String::new();
+    let mut at = from;
+    for &(s, e) in said.iter().filter(|r| r.0 >= from && r.1 <= to) {
+        // Node offsets fall on token edges; `get` keeps a bad one from panicking.
+        let (Some(before), Some(value)) = (src.get(at..s), src.get(s..e)) else {
+            return src.get(from..to).unwrap_or_default().to_string();
+        };
+        out.push_str(before);
+        out.push_str(&crate::safety::strip_quoted_regions(value));
+        at = e;
+    }
+    out.push_str(src.get(at..to).unwrap_or_default());
+    out
+}
+
+/// gh's builtin commands whose `--body`/`-b`/`--title`/`-t` value is text
+/// posted to GitHub (#1210). An extension or alias (`gh my-ext -b …`) can run
+/// its arguments, so only these exact names count.
+const GH_MESSAGE_COMMANDS: &[&str] = &["issue", "pr", "release"];
+
+/// #1210: byte ranges (in `src`) of the message values of `node` when it is
+/// `git … commit` (`-m`, `--message`, `--message=`, glued `-m…`, `-am …`) or
+/// `gh issue|pr|release …` (`--body`, `-b`, `--title`, `-t`, `=`/glued). Git
+/// stores that text and gh posts it; neither runs it. Exact program names
+/// only, and only a statement on its own or in a `&&`/`||`/`;` list: in a
+/// pipeline the next stage may run git's output (fail closed).
+fn message_value_ranges(node: tree_sitter::Node, src: &str) -> Vec<(usize, usize)> {
+    let mut said = Vec::new();
+    if node.kind() != "command"
+        || !node
+            .parent()
+            .is_none_or(|p| matches!(p.kind(), "program" | "list"))
+    {
+        return said;
+    }
+    let mut cursor = node.walk();
+    let words: Vec<tree_sitter::Node> = node
+        .named_children(&mut cursor)
+        .skip_while(|w| w.kind() != "command_name")
+        .filter(|w| !w.kind().ends_with("redirect"))
+        .collect();
+    let text = |w: &tree_sitter::Node| w.utf8_text(src.as_bytes()).unwrap_or_default();
+    let Some((name, args)) = words.split_first() else {
+        return said;
+    };
+    // (long flags, short flag letters, short letters that may come before it
+    // in a cluster, short flags that take the next word as their value).
+    let (rest, long, short, cluster, valued): (&[_], &[&str], &str, &str, &str) = match text(name) {
+        "git" => {
+            // Global options, as `safety::git_write_subcommand` steps them.
+            let mut i = 0;
+            while args.get(i).is_some_and(|w| text(w).starts_with('-')) {
+                i +=
+                    1 + usize::from(crate::safety::GIT_GLOBAL_VALUE_OPTS.contains(&text(&args[i])));
+            }
+            match args.get(i) {
+                Some(w) if text(w) == "commit" => {
+                    (&args[i + 1..], &["--message"], "m", "anpqsvz", "CFct")
+                }
+                _ => return said,
+            }
+        }
+        "gh" if args
+            .first()
+            .is_some_and(|w| GH_MESSAGE_COMMANDS.contains(&text(w))) =>
+        {
+            (&args[1..], &["--body", "--title"], "bt", "", "")
+        }
+        _ => return said,
+    };
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        let (t, start) = (text(w), w.start_byte());
+        i += 1;
+        if t == "--" {
+            break;
+        }
+        if long.contains(&t) {
+            said.extend(rest.get(i).map(|v| (v.start_byte(), v.end_byte())));
+            i += 1;
+        } else if let Some(eq) = long.iter().find(|l| t.starts_with(&format!("{l}="))) {
+            said.push((start + eq.len() + 1, w.end_byte()));
+        } else if t.starts_with('-') && !t.starts_with("--") {
+            // A short cluster: flag letters, then a message letter whose value
+            // is the rest of the word or the next word.
+            for (at, c) in t.char_indices().skip(1) {
+                let after = at + c.len_utf8();
+                if short.contains(c) {
+                    match after == t.len() {
+                        true => {
+                            said.extend(rest.get(i).map(|v| (v.start_byte(), v.end_byte())));
+                            i += 1;
+                        }
+                        false => said.push((start + after, w.end_byte())),
+                    }
+                    break;
+                }
+                if !cluster.contains(c) {
+                    i += usize::from(valued.contains(c) && after == t.len());
+                    break;
+                }
+            }
+        }
+    }
+    said
 }
 
 /// The whole of `cmd` is one `echo`/`printf` command (#1196): its quoted
@@ -141,6 +268,17 @@ pub(crate) fn is_single_word_only_command(cmd: &str) -> bool {
 /// `literal_words: false` is the pattern side of the wildcard rule: an allow
 /// pattern is full of `*` by design, so only its structure is read.
 fn word_only(cmd: &str, literal_words: bool) -> bool {
+    matches!(word_only_shape(cmd, literal_words, false), Ok(1))
+}
+
+/// The walk behind [`word_only`] and [`tree_allow`]: `Ok(n)` with the number
+/// of `command` nodes when every node is word-only, else why not, in user
+/// terms. `sequence: false` is one plain command (a single top-level node,
+/// no operator); `sequence: true` is Codex's whole contract
+/// (`try_parse_word_only_commands_sequence`): also `list` and `pipeline`
+/// nodes and the `&&` `||` `;` `|` operators, plus whitespace tokens (a
+/// newline between commands).
+fn word_only_shape(cmd: &str, literal_words: bool, sequence: bool) -> Result<usize, String> {
     const WORD_ONLY: &[&str] = &[
         "program",
         "command",
@@ -152,37 +290,44 @@ fn word_only(cmd: &str, literal_words: bool) -> bool {
         "concatenation",
         "number",
     ];
+    const SEQUENCE_KINDS: &[&str] = &["list", "pipeline"];
+    const SEQUENCE_TOKENS: &[&str] = &["&&", "||", ";", "|", "'"];
+    let unreadable = || "yoyo cannot parse it".to_string();
     let mut parser = tree_sitter::Parser::new();
     let language: tree_sitter::Language = tree_sitter_bash::LANGUAGE.into();
-    if parser.set_language(&language).is_err() {
-        return false;
-    }
-    let Some(tree) = parser.parse(cmd, None) else {
-        return false;
-    };
+    parser.set_language(&language).map_err(|_| unreadable())?;
+    let tree = parser.parse(cmd, None).ok_or_else(unreadable)?;
     let root = tree.root_node();
-    if root.has_error() || root.named_child_count() != 1 {
-        return false;
+    if root.has_error() {
+        return Err(unreadable());
+    }
+    if !sequence && root.named_child_count() != 1 {
+        return Err("it is more than one command".to_string());
     }
     let mut commands = 0;
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
         if node.is_missing() || node.is_error() {
-            return false;
+            return Err(unreadable());
         }
+        let kind = node.kind();
         if node.is_named() {
-            if !WORD_ONLY.contains(&node.kind()) {
-                return false;
+            if !WORD_ONLY.contains(&kind) && !(sequence && SEQUENCE_KINDS.contains(&kind)) {
+                return Err(shape_reason(kind));
             }
-            commands += usize::from(node.kind() == "command");
+            commands += usize::from(kind == "command");
             let is_word = node.parent().is_some_and(|p| p.kind() == "command");
             if literal_words && is_word && word_is_dynamic(node.utf8_text(cmd.as_bytes())) {
-                return false;
+                return Err("it has a word bash rewrites before running it (a glob, \
+                            brace list, backslash or `~`)"
+                    .to_string());
             }
-        } else if node.kind() != "\"" {
+        } else if kind != "\""
+            && !(sequence && (SEQUENCE_TOKENS.contains(&kind) || kind.trim().is_empty()))
+        {
             // The only anonymous token a plain command has is a string's quote.
-            return false;
+            return Err(shape_reason(kind));
         }
         if cursor.goto_first_child() {
             continue;
@@ -192,10 +337,50 @@ fn word_only(cmd: &str, literal_words: bool) -> bool {
                 break;
             }
             if !cursor.goto_parent() {
-                return commands == 1;
+                return Ok(commands);
             }
         }
     }
+}
+
+/// Why a node kind outside the word-only set sends a command to the prompt.
+fn shape_reason(kind: &str) -> String {
+    let what = match kind {
+        "file_redirect"
+        | "heredoc_redirect"
+        | "herestring_redirect"
+        | "redirected_statement"
+        | ">"
+        | ">>"
+        | "<"
+        | "&>"
+        | "&>>"
+        | ">&"
+        | "<&"
+        | "<<"
+        | "<<-"
+        | "<<<"
+        | ">|" => "a redirection",
+        "command_substitution" | "process_substitution" | "$(" | "`" | "<(" | ">(" => {
+            "a command substitution"
+        }
+        "subshell" | "compound_statement" | "(" | ")" | "{" | "}" => "a subshell or group",
+        "for_statement"
+        | "c_style_for_statement"
+        | "while_statement"
+        | "if_statement"
+        | "case_statement"
+        | "function_definition"
+        | "test_command"
+        | "negated_command" => "control flow",
+        "variable_assignment" | "variable_assignments" => "a variable assignment",
+        "simple_expansion" | "expansion" | "arithmetic_expansion" | "$" => "a variable expansion",
+        "&" => "a background `&`",
+        "comment" => "a comment",
+        "ansi_c_string" | "translated_string" => "a `$'…'` string",
+        _ => return format!("it contains `{kind}`, which yoyo does not treat as plain words"),
+    };
+    format!("it contains {what}")
 }
 
 #[cfg(test)]
@@ -233,7 +418,7 @@ pub(crate) fn unanalyzable_reason(cmd: &str) -> Option<String> {
     let walked = walk_nodes(cmd, &["command"], &mut |_, node| {
         if found.is_none() {
             found = eval_in_command_position(node, cmd)
-                .or_else(|| argv_text(node, cmd).err())
+                .or_else(|| argv_text(node, cmd, &[]).err())
                 .or_else(|| {
                     let body = dash_c_body(node, cmd)?;
                     nested(|| unanalyzable_reason(&body)).unwrap_or_else(|| {
@@ -402,6 +587,75 @@ pub(crate) fn pre_prompt_route(always: bool, allow: Option<bool>, unanalyzable: 
         _ if unanalyzable => PrePrompt::Ask,
         (_, true) | (Some(true), _) => PrePrompt::Approve,
         (None, false) => PrePrompt::Ask,
+    }
+}
+
+/// #1202 step 2: what the allow rules make of a command read as a tree.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TreeAllow {
+    /// Every simple command is covered and the tree is word-only: run unasked.
+    Allowed,
+    /// An allow rule covers part of it, but not enough: ask, saying why.
+    Ask(String),
+    /// No allow rule covers any of it: the ordinary prompt.
+    NotCovered,
+}
+
+/// Owner's step 2: an allow rule auto-approves only when **every** simple
+/// command the tree extracts satisfies `allowed` and the whole tree is
+/// word-only in Codex's sense (`try_parse_word_only_commands_sequence`: plain
+/// words joined by `&&` `||` `;` `|` or newlines, so no redirect,
+/// substitution, expansion, assignment, subshell or control flow). Anything
+/// else asks. `allowed` gets each command's source text, the spelling the
+/// user's patterns are written in; a word-only tree has no word bash rewrites
+/// (`word_is_dynamic`), so that text is what runs, less its quotes.
+pub(crate) fn tree_allow(cmd: &str, allowed: &dyn Fn(&str) -> bool) -> TreeAllow {
+    let mut uncovered = None;
+    let mut covered_any = false;
+    let _ = walk_nodes(cmd, &["command"], &mut |text, _| {
+        if allowed(text) {
+            covered_any = true;
+        } else if uncovered.is_none() {
+            uncovered = Some(text.replace('\n', " "));
+        }
+    });
+    let shape = word_only_shape(cmd, true, true);
+    match (shape, uncovered) {
+        (Ok(n), None) if n > 0 => TreeAllow::Allowed,
+        _ if !covered_any => TreeAllow::NotCovered,
+        (Err(why), _) => TreeAllow::Ask(why),
+        (Ok(_), Some(text)) => {
+            let shown = crate::format::truncate_with_ellipsis(&text, 60);
+            TreeAllow::Ask(format!("`{shown}` is not covered by an allow rule"))
+        }
+        (Ok(_), None) => TreeAllow::NotCovered, // no command at all
+    }
+}
+
+/// The confirm closure's allow verdict under step 2, and the reason to print
+/// when an allow rule matched but the command still asks. `cmd` is the text
+/// the closure got, `inner` its command (`warned_command`), `check` the allow
+/// list's verdict on a text. Deny wins. A command the safety analysis warned
+/// about is approved only if the old whole-text rule already approved it AND
+/// the tree does: step 2 never approves a warned command it did not before.
+pub(crate) fn tree_allow_verdict(
+    cmd: &str,
+    inner: &str,
+    check: &dyn Fn(&str) -> Option<bool>,
+) -> (Option<bool>, Option<String>) {
+    let whole = check(cmd);
+    if whole == Some(false) {
+        return (whole, None);
+    }
+    let warned = inner.len() != cmd.len();
+    match tree_allow(inner, &|unit| check(unit) == Some(true)) {
+        TreeAllow::Allowed if !warned || whole == Some(true) => (Some(true), None),
+        TreeAllow::Ask(why) => (None, Some(why)),
+        _ if whole == Some(true) => (
+            None,
+            Some("an allow rule matches the whole text, but not each command in it".into()),
+        ),
+        _ => (None, None),
     }
 }
 
@@ -734,7 +988,11 @@ const ARGV_WORD_KINDS: &[&str] = &[
 
 /// A check unit's text with every word re-spelt as the argv bash runs, or
 /// `None` when no word changes. `Err` is the Unanalyzable reason.
-fn argv_text(unit: tree_sitter::Node, src: &str) -> Result<Option<String>, String> {
+fn argv_text(
+    unit: tree_sitter::Node,
+    src: &str,
+    said: &[(usize, usize)],
+) -> Result<Option<String>, String> {
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut cursor = unit.walk();
     let mut stack = vec![unit];
@@ -747,7 +1005,11 @@ fn argv_text(unit: tree_sitter::Node, src: &str) -> Result<Option<String>, Strin
                 let Ok(text) = word.utf8_text(src.as_bytes()) else {
                     continue;
                 };
-                if let Some(words) = respell_word(text, word.kind() == "command_name")? {
+                let (s, e) = (word.start_byte(), word.end_byte());
+                if said.iter().any(|r| r.0 >= s && r.1 <= e) {
+                    // #1210: a message value is a mention, not argv to re-spell.
+                    edits.push((s, e, blank_mentions(src, s, e, said)));
+                } else if let Some(words) = respell_word(text, word.kind() == "command_name")? {
                     edits.push((word.start_byte(), word.end_byte(), words.join(" ")));
                 }
             }

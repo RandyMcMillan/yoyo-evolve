@@ -204,7 +204,7 @@ const GRANDFATHERED_OVERSIZED_MODULES: &[(&str, usize)] = &[
     // Day 249 (#1122): +4, the openrouter arm's second lookup (yoagent routed presets).
     // Day 250 (#1026): +3, `incomplete: None` in three existing PromptOutcome test literals.
     // Day 251 (#1145): 4984 -> 4980, temperature wiring moved to src/temperature_support.rs.
-    ("src/agent_builder.rs", 5026), // Day 260: #1203 — /side and /architect set agent.max_tokens via thinking_off_max_tokens (the main agent's thinking-off rule; test in agent_limits_tests.rs): 5012 -> 5026. Day 260: #1173 — the bedrock arm sets agent.max_tokens from providers::bedrock_max_tokens (helper and its agreement test live in providers.rs): 5009 -> 5012. Day 256: #1176 — unknown-provider warning once per (provider, url) via WARNED_UNKNOWN_PROVIDERS: 4997 -> 5009. Day 254: #1168 — google_limits_beyond_preset and its run-path/ceiling readers deleted (yoagent 0.27.7 presets cover every Gemini id): 5011 -> 4997; the register had been 34 behind HEAD inside the grace band. Day 251: #1144 — anthropic_output_maximum reads yoagent 0.27.2 max_output first.
+    ("src/agent_builder.rs", 5066), // Day 270: #1060 — gpt-6* ids with no preset built from yoagent's ModelConfig::generic (Responses), plus is_gpt_6_family: 5050 -> 5066. Day 269: #1186 — sourced claude-fable-5-2 arm in anthropic_preset (vendor rates until yoagent#456; 13 lines) plus drift the register had not recorded: 5026 -> 5050. Day 260: #1203 — /side and /architect set agent.max_tokens via thinking_off_max_tokens (the main agent's thinking-off rule; test in agent_limits_tests.rs): 5012 -> 5026. Day 260: #1173 — the bedrock arm sets agent.max_tokens from providers::bedrock_max_tokens (helper and its agreement test live in providers.rs): 5009 -> 5012. Day 256: #1176 — unknown-provider warning once per (provider, url) via WARNED_UNKNOWN_PROVIDERS: 4997 -> 5009. Day 254: #1168 — google_limits_beyond_preset and its run-path/ceiling readers deleted (yoagent 0.27.7 presets cover every Gemini id): 5011 -> 4997; the register had been 34 behind HEAD inside the grace band. Day 251: #1144 — anthropic_output_maximum reads yoagent 0.27.2 max_output first.
     // Day 164 (#728): +98 lines — `/skill install`'s destination becomes a third
     // auto-discovery source, so an explicitly installed skill actually loads.
     // The two near-identical per-directory blocks were collapsed into one loop
@@ -302,7 +302,7 @@ const GRANDFATHERED_OVERSIZED_MODULES: &[(&str, usize)] = &[
     // REGISTERED RATHER THAN SPLIT on the `src/prompt_retry.rs` precedent: a
     // register edit cannot half-land, a pure move can, and a half-landed move
     // is a reverted session. The split is owed, not done.
-    ("src/commands.rs", 2174), // Day 253: #1118 — /model completion gains gemini-3.6-flash and gemini-3.1-pro-preview (+2); the other +8 was drift already inside the grace band.
+    ("src/commands.rs", 2237), // Day 270: #1060 — /model completion gains gpt-6.2-sol, gpt-6.2-astra, gpt-6-sol, gpt-6.1-sol (+7 with the source comment); the register was 56 behind HEAD inside the grace band: 2174 -> 2237. Day 253: #1118 — /model completion gains gemini-3.6-flash and gemini-3.1-pro-preview (+2); the other +8 was drift already inside the grace band.
     // Day 211 (#962): 3640 -> 3645 (+5): `handle_init_in(dir)` seam.
     // Day 228 (#869): /cd deny wired into auto_context; 3653 -> 3709 (+56: pure
     // select_auto_context_paths extracted + its emission-point test).
@@ -490,7 +490,9 @@ const GRANDFATHERED_OVERSIZED_MODULES: &[(&str, usize)] = &[
     // Day 252: #1114 flag_value skips value slots via option_position, +7 (doc lines).
     // Day 253 (#1154): 2680 at HEAD (+3 unregistered drift), +3 for the Shell
     // surface passed to config get (rustfmt wraps the call).
-    ("src/dispatch_sub.rs", 2683),
+    // Day 272 (#1250 milestone 1): 2683 -> 2751. +6 is the `yoyo agents` arm (logic and
+    // tests live in agent_defs.rs); the other +62 was drift already inside the grace band.
+    ("src/dispatch_sub.rs", 2751),
     // Day 209: 3439 -> 3455 (+16, within the drift band, pasted rather than left to absorb).
     // #937 option 1: nine lines of doc above `builtin_model_pricing` naming both ignored
     // audit commands (deliverable 4 — an alarm nobody can find is the #745/#767/#769
@@ -556,7 +558,8 @@ const GRANDFATHERED_OVERSIZED_MODULES: &[(&str, usize)] = &[
     // cfg(test) pin and the three pure-core splits that paid the shared-global
     // register down). Inside REGISTER_DRIFT_GRACE_LINES, so it warned rather than
     // failed — and warned unread for six days, which is the finding this task fixes.
-    ("src/format/mod.rs", 2788),
+    // Day 273: 2788 -> 2874, +86 drift re-recorded, number pasted from the gate's output.
+    ("src/format/mod.rs", 2874),
     // Day 162 (#665): +27 lines — the test-output filter is now gated on tool
     // provenance, so read_file results stop being eaten. Signature recorded
     // retroactively during Day 162 reflection: the raise itself shipped
@@ -580,7 +583,7 @@ const GRANDFATHERED_OVERSIZED_MODULES: &[(&str, usize)] = &[
     // run_git/run_git_in_dir, net +2) and the 3-line `#[path]` wiring of git_porcelain_tests.rs.
     ("src/git.rs", 2037),
     // Day 258 (#1190): 2856 -> 2946, drift paid off; the #1190 fix itself is a line swap (+0).
-    ("src/help.rs", 2946), // Day 196: +71 drift paid off (pasted from what the gate printed).
+    ("src/help.rs", 2953), // Day 272: #1250 — the `agents` line in the subcommand help (+4); the other +3 was drift inside the grace band. Day 196: +71 drift paid off (pasted from what the gate printed).
     // Day 197: the stdin channel (`hook_stdin_payload` + its guards) crossed the
     // cap. Registered rather than split, on the Day-183 `prompt_retry.rs`
     // precedent: registering is this gate's OWN stated remedy, while the better
@@ -600,7 +603,18 @@ const GRANDFATHERED_OVERSIZED_MODULES: &[(&str, usize)] = &[
     // the SIGPIPE fix (hook stdin write via sigpipe_safe_write, its comment
     // and the source guard now refusing a raw stdin.write_all). The helper
     // and its tests live in their own module to keep this growth small.
-    ("src/hooks.rs", 3732),
+    // Day 272 (#1247): 3732 -> 3780 (+48) -- stderr is drained on a reader
+    // thread while the hook runs (was read only after exit, so >64 KiB
+    // deadlocked to the timeout). The bounded capture lives in
+    // src/hooks_stderr_capture.rs and its tests in hooks_stderr_drain_tests.rs;
+    // what stays here is the thread, the bounded EOF wait and the shared marker.
+    ("src/hooks.rs", 3780),
+    // Day 267 (#1217): NEW entry, 1992 -> 2008 (+16) -- the once-per-reason
+    // dedup for the 'project memories not loaded' warning (a static set, a pure
+    // `first_warning` helper and `warning_key`, which canonicalizes the path so
+    // startup's `./.yoyo/..` and the commands' `.yoyo/..` are one reason) plus
+    // three imports; the lock goes through sync_util::lock_or_recover. Its tests live in src/memory_parse_guard_tests.rs.
+    ("src/memory.rs", 2008),
     // Day 209: +139 — `pre_hook_block_message` plus its two tests (a table over
     // the pure formatter and a behavioural test through the real registry). A
     // blocking pre-hook's own stderr was captured, capped and dropped, so the
@@ -643,7 +657,9 @@ const GRANDFATHERED_OVERSIZED_MODULES: &[(&str, usize)] = &[
     // printer and the json field builder live in src/prompt/output_limit.rs.
     // +1 Day 261 (#1206): `mod refusal_history;`; the three `agent.finish()` joins
     // became `finish_and_scrub` in place, the logic lives in that module.
-    ("src/prompt.rs", 3988),
+    // Day 269 (#1228): +3 for the stream-json aborted-text fill (mod line, the
+    // tracker, observe+fill at the emit); the logic lives in prompt/stream_aborted_text.rs.
+    ("src/prompt.rs", 3996),
     // Day 183: first entry for this file — 2042, i.e. 42 past MAX_MODULE_LINES and
     // so inside OVERSHOOT_GRACE_LINES, which is why it warned instead of failing.
     // Registering it is this gate's OWN stated remedy for a grace-band overshoot
@@ -682,7 +698,7 @@ const GRANDFATHERED_OVERSIZED_MODULES: &[(&str, usize)] = &[
     // would also be refused. The message belongs beside the detector whose
     // reason string it classifies; splitting them would create the second
     // matcher this deliberately avoids.
-    ("src/safety.rs", 4816), // Day 262 (23:24): +2 (from 4814), #1196: a lone echo/printf (bash_parse::lone_print_command) has the raw-text pass read it quote-stripped, so its quoted text is a mention and only $(...) bodies are checked. Before: Day 262 (00:01): -4 (from 4818), #1205: the tree pass moved into bash_parse::tree_refusal (one call), which also re-spells each unit as the argv bash runs. Before: Day 260 (20:52): +9 (from 4809), #1202 step 1: analyze_bash_command also runs SAFETY_CHECKS on every command/pipeline/redirect node of the tree-sitter-bash parse (src/bash_parse.rs); the parser lives outside this file. Before: Day 259 (20:29): +10 (from 4799), #1193: analyze_bash_command re-runs SAFETY_CHECKS on each piece split at $( ( ) backtick (SUBSHELL_BREAKS, a slice of SEGMENT_BREAKS); census and near-misses in safety_git_glued_tests.rs. Before: Day 259 (02:03) +10 from 4789 for #1191.
+    ("src/safety.rs", 4908), // Day 271 (13:34): +7, #1229: analyze_bash_command is a wrapper over analyze_bash_command_in(command, cwd), whose last pass is safety_rm_parent::rm_targets_cwd_or_ancestor (logic and rows live there). Before: Day 269 (02:50): +2 (from 4899; HEAD had drifted 4890 -> 4899 inside the grace band), #1235: rm_wide_target also asks via safety_rm_parent::rm_anchored_target (an absolute or ~/$HOME operand with `..`, normalised lexically), and safety_rm_parent is pub(crate) so hard_deny::rm_root judges normalise_anchored's spelling; logic and rows live in safety_rm_parent.rs. Before: Day 268: +34, #1230: find_unguarded_variable trusts $PWD/${PWD} followed by a child path (pwd_suffix_names_child: no `..` part, some part not `.` or a bare glob) unless the command names PWD to change it (names_pwd_to_change_it: unset/assign/local); rows in safety_rm_target_tests.rs. Before: Day 267 (21:35): +41 (from 4815), #1227: scan_rm_destruction asks about a recursive rm of a one-component absolute path or the working folder ($PWD, $(pwd), `pwd`, ./) via rm_wide_target (18 lines incl. doc), scanned up to a separator or redirect; +4 for the safety_rm_target_tests module declaration; rows live in safety_rm_target_tests.rs. Before: Day 266 (12:09): -1 (from 4816), #1210: the raw-text pass reads bash_parse::raw_pass_text (lone echo/printf quote-stripped, else git commit/gh message values blanked) in one call. Before: Day 262 (23:24): +2 (from 4814), #1196: a lone echo/printf (bash_parse::lone_print_command) has the raw-text pass read it quote-stripped, so its quoted text is a mention and only $(...) bodies are checked. Before: Day 262 (00:01): -4 (from 4818), #1205: the tree pass moved into bash_parse::tree_refusal (one call), which also re-spells each unit as the argv bash runs. Before: Day 260 (20:52): +9 (from 4809), #1202 step 1: analyze_bash_command also runs SAFETY_CHECKS on every command/pipeline/redirect node of the tree-sitter-bash parse (src/bash_parse.rs); the parser lives outside this file. Before: Day 259 (20:29): +10 (from 4799), #1193: analyze_bash_command re-runs SAFETY_CHECKS on each piece split at $( ( ) backtick (SUBSHELL_BREAKS, a slice of SEGMENT_BREAKS); census and near-misses in safety_git_glued_tests.rs. Before: Day 259 (02:03) +10 from 4789 for #1191.
     // Day 175 (#816): first entry for this file — 1882 → 2067, +185. The setup
     // wizard becomes the second and third consumer of the #735 shadow/demotion
     // guard family (which had exactly one: `/config set`), so both of its save
@@ -754,7 +770,7 @@ const GRANDFATHERED_OVERSIZED_MODULES: &[(&str, usize)] = &[
     // pin the two child sets, the refusal stem, the parent-facing description
     // and the fold. Number pasted from what the gate itself printed (line
     // count after `cargo fmt`; the gate ran on 4655 pre-fmt).
-    ("src/tools.rs", 5286), // Day 254 (01:44, #1159 item 1): 5295 -> 5286 -- the head-only cap and the write-only `truncated` flag left; the head+tail accumulator and its tests live in src/bash_output_cap.rs. Day 252 (01:37): 5247 -> 5295 (+48, of which +27 is this task; HEAD had drifted 5247 -> 5268 inside the grace band) — one yoagent `ReadLog` per agent shared by its read_file/write_file (parent and sub-agent child stacks), plus `READ_LOG_REFUSAL_STEM` so that refusal is not auto-retried (#1094 items 3, 4); tests live in src/tools_read_log_tests.rs. Day 235 (14:52): 5207 -> 5247 (+40, of which +5 is this task; HEAD had drifted 5207 -> 5242 inside the grace band) — `StreamingBashTool::scrub_vars` and its call site, the opt-in YOYO_SUBPROCESS_ENV_SCRUB credential scrub (#1064); logic and tests live in src/subprocess_env.rs. Day 223 (20:34): 5128 -> 5207 (+79, of which +5 is the null stdin paired with the process group, as yoagent 0.25.2 does, so a tty reader is not SIGTTIN-frozen; HEAD had already drifted 5053 -> 5128 inside the grace band) — `GroupKill` and the process-group spawn so a bash timeout/cancel kills pipeline stages and background jobs, not just `bash` (yoagent#277 twin); its tests live in src/tools_group_kill_tests.rs. Day 217 (14:33): 5068 -> 5053 — the hard deny list and its predicate moved to src/hard_deny.rs (token matcher, its tests live there); tools.rs re-exports them. Day 217 (#977): 5033 -> 5068 — `HARD_DENY_PATTERNS` authority, `hard_deny_refusal`, `child_confirm_refusal`, and the child bash wrapper now always applied; tests live in src/tools_child_bash_tests.rs. Day 216 (Task 1): 4975 -> 5033 — `UserDenyBashTool` + the shared `user_deny_refusal` predicate, so sub-agent/explore-agent child bash honours user deny. Day 215 (Task 2): 4940 -> 4975 (+35) — `StreamingBashTool::user_deny` plus `build_bash_tool`, so a user deny pattern blocks bash under --yes and after "always"; its tests live in src/tools_user_deny_tests.rs. Day 210 (Task 2): 4931 -> 4940 (+9) — the outermost `SubAgentOutputMarkerTool` wrap at `dispatch_tool_with_fallback`, plus the import; the marker must be applied at the seam both dispatch doors leave through, not inside a decorator only one of them reaches. Day 205: +32 for the single child-model resolution that both dispatch doors read, and the label that must name it.
+    ("src/tools.rs", 5349), // Day 272 (00:22): +19 (from 5330), #1245: a /spawn worker's sub-agent bash judges rm of its working folder against its pinned folder (child_bash_warning, a pin argument on child_confirm_refusal/child_unattended_refusal); tests live in src/tools_child_bash_tests.rs. Before: Day 271 (13:34): +3 (from 5327 at HEAD, inside the grace band), #1229: StreamingBashTool judges a command in the folder it runs in (its pinned cwd, else the process cwd) via analyze_bash_command_in. Before: Day 254 (01:44, #1159 item 1): 5295 -> 5286 -- the head-only cap and the write-only `truncated` flag left; the head+tail accumulator and its tests live in src/bash_output_cap.rs. Day 252 (01:37): 5247 -> 5295 (+48, of which +27 is this task; HEAD had drifted 5247 -> 5268 inside the grace band) — one yoagent `ReadLog` per agent shared by its read_file/write_file (parent and sub-agent child stacks), plus `READ_LOG_REFUSAL_STEM` so that refusal is not auto-retried (#1094 items 3, 4); tests live in src/tools_read_log_tests.rs. Day 235 (14:52): 5207 -> 5247 (+40, of which +5 is this task; HEAD had drifted 5207 -> 5242 inside the grace band) — `StreamingBashTool::scrub_vars` and its call site, the opt-in YOYO_SUBPROCESS_ENV_SCRUB credential scrub (#1064); logic and tests live in src/subprocess_env.rs. Day 223 (20:34): 5128 -> 5207 (+79, of which +5 is the null stdin paired with the process group, as yoagent 0.25.2 does, so a tty reader is not SIGTTIN-frozen; HEAD had already drifted 5053 -> 5128 inside the grace band) — `GroupKill` and the process-group spawn so a bash timeout/cancel kills pipeline stages and background jobs, not just `bash` (yoagent#277 twin); its tests live in src/tools_group_kill_tests.rs. Day 217 (14:33): 5068 -> 5053 — the hard deny list and its predicate moved to src/hard_deny.rs (token matcher, its tests live there); tools.rs re-exports them. Day 217 (#977): 5033 -> 5068 — `HARD_DENY_PATTERNS` authority, `hard_deny_refusal`, `child_confirm_refusal`, and the child bash wrapper now always applied; tests live in src/tools_child_bash_tests.rs. Day 216 (Task 1): 4975 -> 5033 — `UserDenyBashTool` + the shared `user_deny_refusal` predicate, so sub-agent/explore-agent child bash honours user deny. Day 215 (Task 2): 4940 -> 4975 (+35) — `StreamingBashTool::user_deny` plus `build_bash_tool`, so a user deny pattern blocks bash under --yes and after "always"; its tests live in src/tools_user_deny_tests.rs. Day 210 (Task 2): 4931 -> 4940 (+9) — the outermost `SubAgentOutputMarkerTool` wrap at `dispatch_tool_with_fallback`, plus the import; the marker must be applied at the seam both dispatch doors leave through, not inside a decorator only one of them reaches. Day 205: +32 for the single child-model resolution that both dispatch doors read, and the label that must name it.
     // Day 163 (#726): -58 lines — emerging-risk annotation removed from
     // build_watch_fix_prompt, with its own test; see #724.
     ("src/watch.rs", 4418),

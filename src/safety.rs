@@ -106,7 +106,13 @@ pub(crate) const COMMAND_SEPARATORS: &[&str] = &[";", "&&", "||", "|"];
 
 /// Analyze a bash command for potentially dangerous patterns.
 /// Returns `Some(reason)` if the command looks destructive.
+/// #1229: judged against the process's working folder; [`analyze_bash_command_in`] takes it.
 pub fn analyze_bash_command(command: &str) -> Option<String> {
+    analyze_bash_command_in(command, std::env::current_dir().ok().as_deref())
+}
+
+/// [`analyze_bash_command`] for a command that runs in `cwd` (`None`: unknown).
+pub fn analyze_bash_command_in(command: &str, cwd: Option<&std::path::Path>) -> Option<String> {
     let cmd = command.trim();
     let check = |c: &str| {
         let lower = c.to_lowercase();
@@ -115,9 +121,8 @@ pub fn analyze_bash_command(command: &str) -> Option<String> {
     // #1193: a trigger glued to `$(`, `(`, `)` or a backtick slips the token
     // anchors, so each subshell piece (quotes stripped) is checked on its own.
     let stripped = strip_quoted_regions(cmd);
-    // #1196: a lone echo/printf's quoted text is a mention; `$(…)` bodies stay.
-    let lone_print = crate::bash_parse::lone_print_command(cmd);
-    check(if lone_print { &stripped } else { cmd })
+    // #1196/#1210: a lone echo/printf's quoted text, or a git commit/gh message, is a mention.
+    check(&crate::bash_parse::raw_pass_text(cmd, &stripped))
         .or_else(|| {
             let mut pieces = stripped.split(SUBSHELL_BREAKS).map(str::trim);
             let split = stripped.contains(SUBSHELL_BREAKS);
@@ -127,6 +132,7 @@ pub fn analyze_bash_command(command: &str) -> Option<String> {
         // included. Only adds refusals; a parse issue keeps the text checks.
         // #1205: and each unit re-spelt as the argv bash runs.
         .or_else(|| crate::bash_parse::tree_refusal(cmd, &check))
+        .or_else(|| safety_rm_parent::rm_targets_cwd_or_ancestor(cmd, cwd?)) // #1229
 }
 
 /// Check if a character position is at a word boundary (start of a command/token).
@@ -438,7 +444,7 @@ fn scan_rm_destruction(cmd: &str, _cmd_lower: &str) -> Option<String> {
             if has_r {
                 // Check for " /" at end of command (bare root) or " / " (root as arg)
                 // Also check "~" and "$HOME" as standalone args
-                // Also check "." and ".." — recursive delete of cwd or parent is almost always destructive
+                // Also check "." (the parent, `..`, is rm_wide_target's, #1232)
                 for raw_token in &tokens {
                     // Strip trailing closers from nested constructs first, so
                     // `/)]}` (subscript/test-bracket nesting) compares as `/`.
@@ -459,7 +465,6 @@ fn scan_rm_destruction(cmd: &str, _cmd_lower: &str) -> Option<String> {
                         || token == "${HOME}/"
                         || token == "${HOME}/*"
                         || token == "."
-                        || token == ".."
                     {
                         let severity = if has_f { "force-" } else { "" };
                         return Some(format!(
@@ -481,18 +486,39 @@ fn scan_rm_destruction(cmd: &str, _cmd_lower: &str) -> Option<String> {
                         }
                     }
                 }
+                // #1227: a top-level folder or the working folder, up to a separator.
+                // #1232: a redirect and its target are skipped, not a stop, so
+                // `rm -rf 2>/dev/null ..` is still read.
+                let mut redirect_target = false;
+                for raw_token in tokens.iter().skip(1) {
+                    if matches!(*raw_token, "&&" | "||" | "|" | ";" | "&") {
+                        break;
+                    }
+                    if std::mem::take(&mut redirect_target) || raw_token.contains(['>', '<']) {
+                        redirect_target = raw_token.ends_with(['>', '<']);
+                        continue;
+                    }
+                    if let Some(what) = rm_wide_target(raw_token) {
+                        let severity = if has_f { "force-" } else { "" };
+                        return Some(format!("Destructive command: {severity}recursive delete targeting {what} '{raw_token}'"));
+                    }
+                    if raw_token.ends_with(';') {
+                        break;
+                    }
+                }
                 // Day 144: recursive-force rm on an unresolved shell variable.
                 // `rm -rf "$BUILD_DIR/"` with an empty/unset BUILD_DIR expands
                 // to `rm -rf /` (or cwd). Guarded expansions (`${VAR:?}`) abort
                 // on empty by design and pass. Scanning stops at command
                 // separators so variables in later commands aren't rm targets.
                 if has_f {
+                    let pwd_trusted = !names_pwd_to_change_it(cmd);
                     for raw_token in tokens.iter().skip(1) {
                         if matches!(*raw_token, "&&" | "||" | "|" | ";" | "&") {
                             break;
                         }
                         if !raw_token.starts_with('-') {
-                            if let Some(var) = find_unguarded_variable(raw_token) {
+                            if let Some(var) = find_unguarded_variable(raw_token, pwd_trusted) {
                                 return Some(format!(
                                     "Destructive command: rm -rf target contains unresolved variable {var} — an empty expansion would delete from cwd or /"
                                 ));
@@ -510,12 +536,39 @@ fn scan_rm_destruction(cmd: &str, _cmd_lower: &str) -> Option<String> {
     None
 }
 
+/// #1227: what a recursive rm of `token` wipes if it is a top-level folder
+/// (`/home`, `/data/`, `/mnt/*`: any one-component absolute path) or the
+/// working folder (`./`, `$PWD`, `${PWD}`, `"$(pwd)"`, `` `pwd` ``, with or
+/// without a trailing `/`). Quotes and a trailing `;` are ignored.
+fn rm_wide_target(token: &str) -> Option<&'static str> {
+    let t: String = token
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | ';'))
+        .collect();
+    let rel_or_anchored =
+        safety_rm_parent::rm_parent_target(&t).or_else(|| safety_rm_parent::rm_anchored_target(&t)); // #1235: `/tmp/../*`, `~/x/..`
+    if let Some(what) = rel_or_anchored {
+        return Some(what); // #1232: `..` however spelled, `../*`, `build/..`
+    }
+    let t = t
+        .strip_suffix("/*")
+        .unwrap_or(&t)
+        .trim_end_matches(['/', ')', '`', '}']);
+    if matches!(t, "." | "$PWD" | "${PWD" | "$(pwd" | "`pwd") {
+        return Some("the working folder");
+    }
+    let top = t
+        .strip_prefix('/')
+        .is_some_and(|r| !r.is_empty() && !r.contains('/'));
+    top.then_some("top-level folder")
+}
+
 /// Find an unguarded shell variable reference in a token, returning its display
 /// form (e.g. `$BUILD_DIR`). `${VAR:?...}` guarded expansions are skipped —
 /// they abort on empty by design. `$(...)` command substitution is not a
 /// variable reference. All scanned characters are ASCII, so byte indexing here
 /// always lands on char boundaries.
-fn find_unguarded_variable(token: &str) -> Option<String> {
+fn find_unguarded_variable(token: &str, pwd_trusted: bool) -> Option<String> {
     let bytes = token.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -535,13 +588,46 @@ fn find_unguarded_variable(token: &str) -> Option<String> {
         if j > name_start {
             let name = &token[name_start..j];
             let guarded = braced && token[j..].starts_with(":?");
-            if !guarded {
+            // #1230: bash and dash set PWD at startup, so `$PWD/<child>` is
+            // under the working folder; bare `$PWD`, `$PWD/`, `/.`, `/..`
+            // stay flagged, as does any command that names PWD to change it.
+            let pwd_child = pwd_trusted
+                && name == "PWD"
+                && (!braced || token[j..].starts_with('}'))
+                && pwd_suffix_names_child(&token[j + usize::from(braced)..]);
+            if !guarded && !pwd_child {
                 return Some(format!("${name}"));
             }
         }
         i = j.max(i + 1);
     }
     None
+}
+
+/// #1230: `rest` (what follows `$PWD` / `${PWD}`, quotes dropped, cut at a
+/// shell operator) is `/` plus a path with no `..` part and at least one part
+/// that is not `.` or a bare glob, so it names something under the folder.
+fn pwd_suffix_names_child(rest: &str) -> bool {
+    let path: String = rest.chars().filter(|c| !matches!(c, '"' | '\'')).collect();
+    let path = path.split([';', '&', '|', ')', '`', '>', '<', '}']).next();
+    let Some(path) = path.and_then(|p| p.strip_prefix('/')) else {
+        return false;
+    };
+    !path.split('/').any(|p| p == "..")
+        && path
+            .split('/')
+            .any(|p| p.contains(|c| !matches!(c, '*' | '?' | '.')))
+}
+
+/// #1230: `cmd` names PWD other than to read it (`unset PWD`, `PWD=`,
+/// `local PWD`), so `$PWD` may be empty there. `OLDPWD` is not PWD.
+fn names_pwd_to_change_it(cmd: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    cmd.match_indices("PWD").any(|(i, _)| {
+        let (pre, post) = (&cmd[..i], &cmd[i + 3..]);
+        let read = pre.ends_with('$') || pre.ends_with("${");
+        !read && !pre.ends_with(word) && !post.starts_with(word)
+    })
 }
 
 /// Check for force git operations.
@@ -1824,7 +1910,7 @@ const READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
 /// Git *global* options that consume the following token as their value.
 /// Without this, `git -C . commit` reads its subcommand as `-C` and the
 /// commit slips through the classifier entirely.
-const GIT_GLOBAL_VALUE_OPTS: &[&str] = &[
+pub(crate) const GIT_GLOBAL_VALUE_OPTS: &[&str] = &[
     "-C",
     "-c",
     "--git-dir",
@@ -4814,3 +4900,9 @@ mod read_guard_delete_tests;
 #[cfg(test)]
 #[path = "safety_git_glued_tests.rs"]
 mod safety_git_glued_tests;
+
+#[path = "safety_rm_parent.rs"]
+pub(crate) mod safety_rm_parent;
+#[cfg(test)]
+#[path = "safety_rm_target_tests.rs"]
+mod safety_rm_target_tests;

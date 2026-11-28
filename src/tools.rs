@@ -18,7 +18,7 @@ use crate::commands_todo;
 use crate::commands_web;
 use crate::format::*;
 use crate::hooks::{self, maybe_hook, AuditHook, HookRegistry};
-use crate::safety::analyze_bash_command;
+use crate::safety::analyze_bash_command_in;
 use crate::smart_edit::with_smart_edit;
 use crate::tool_wrappers::{
     maybe_confirm, maybe_guard, maybe_guard_arc, sub_agent_model_label, with_auto_check,
@@ -96,6 +96,8 @@ pub struct StreamingBashTool {
     pub progress_requires_tty: bool,
     /// Credential env vars stripped from the child (#1064, opt-in; `subprocess_env.rs`).
     pub scrub_vars: Vec<&'static str>,
+    /// Refuse a warned command instead of running it (#1231, `warned_policy`).
+    pub refuse_warned: bool,
 }
 
 impl Default for StreamingBashTool {
@@ -112,6 +114,7 @@ impl Default for StreamingBashTool {
             lines_per_update: 20,
             progress_requires_tty: true,
             scrub_vars: Vec::new(),
+            refuse_warned: false,
         }
     }
 }
@@ -383,7 +386,15 @@ impl AgentTool for StreamingBashTool {
         }
 
         // Safety analysis — soft warning that routes through confirmation
-        if let Some(warning) = analyze_bash_command(command) {
+        // #1229: judged in the folder the command runs in (`cmd.current_dir` below).
+        let runs_in = self.cwd.as_ref().map(std::path::PathBuf::from);
+        let runs_in = runs_in.or_else(|| std::env::current_dir().ok());
+        if let Some(warning) = analyze_bash_command_in(command, runs_in.as_deref()) {
+            if self.refuse_warned {
+                return Err(ToolError::Failed(crate::warned_policy::unattended_refusal(
+                    &warning,
+                )));
+            }
             if let Some(ref confirm) = self.confirm_fn {
                 if !confirm(&format!("⚠️  {warning}{WARNED_COMMAND_SEP}{command}")) {
                     return Err(ToolError::Failed(
@@ -393,8 +404,8 @@ impl AgentTool for StreamingBashTool {
                 // User confirmed the dangerous command — skip the normal confirm below
                 // by proceeding directly to execution
             }
-            // If no confirm_fn (piped mode), log warning but allow
-            // (the deny_patterns still block the truly catastrophic ones)
+            // No confirm_fn and not refusing: explicit --yes or piped stdin
+            // (`warned_policy`'s table); the deny lists still apply above.
         } else {
             // No safety warning — check normal confirmation callback
             if let Some(ref confirm) = self.confirm_fn {
@@ -1257,6 +1268,7 @@ pub(crate) fn build_bash_tool(
     base_bash.user_deny = permissions.deny.clone();
     base_bash.scrub_vars = crate::subprocess_env::scrub_vars_for_session();
     if auto_approve {
+        base_bash.refuse_warned = crate::warned_policy::refuses_warned();
         return base_bash;
     }
     let flag = Arc::clone(always_approved);
@@ -1267,9 +1279,11 @@ pub(crate) fn build_bash_tool(
     base_bash.with_confirm(move |cmd: &str| {
             // "always", then the allow list, approve without asking, except a
             // command yoyo cannot read (#1202 step 1: fails closed to a prompt).
-            use crate::bash_parse::{pre_prompt_route, unanalyzable_reason, PrePrompt};
+            // #1202 step 2: an allow rule approves only a word-only tree whose
+            // every command it covers (`tree_allow_verdict`).
+            use crate::bash_parse::{pre_prompt_route, tree_allow_verdict, unanalyzable_reason, PrePrompt};
             let always = flag.load(Ordering::Relaxed);
-            let allow = perms.check(cmd);
+            let (allow, tree_ask) = tree_allow_verdict(cmd, warned_command(cmd), &|c| perms.check(c));
             let unreadable = unanalyzable_reason(warned_command(cmd));
             match pre_prompt_route(always, allow, unreadable.is_some()) {
                 PrePrompt::Approve => {
@@ -1285,10 +1299,14 @@ pub(crate) fn build_bash_tool(
                 }
                 PrePrompt::Ask => {}
             }
+            let unread = unreadable.is_some();
             if let Some(reason) = unreadable.filter(|r| !cmd.contains(r.as_str())) {
                 eprintln!("{YELLOW}  ⚠ {reason}{RESET}");
             }
-            if always || allow == Some(true) {
+            if let Some(why) = tree_ask.as_ref().filter(|_| !unread) {
+                eprintln!("{YELLOW}  ⚠ Asking: {why}{RESET}");
+            }
+            if always || allow == Some(true) || tree_ask.is_some() {
                 eprintln!("{DIM}  (asking even though \"always\" or an allow rule matched){RESET}");
             }
             use std::io::BufRead;
@@ -1662,18 +1680,44 @@ pub(crate) use crate::hard_deny::{hard_deny_refusal, HARD_DENY_PATTERNS};
 /// (`analyze_bash_command` flags it and the parent has a confirm prompt), the
 /// child has nobody to ask, so it refuses. Without a parent prompt (piped,
 /// `--yes`) the parent allows such commands, and so does the child.
-pub(crate) fn child_confirm_refusal(parent_confirms: bool, command: &str) -> Option<String> {
+pub(crate) fn child_confirm_refusal(
+    parent_confirms: bool,
+    command: &str,
+    pinned_cwd: Option<&str>,
+) -> Option<String> {
     if !parent_confirms {
         return None;
     }
     // #1202 step 1: what the parent would ask about even after "always".
-    let warning = analyze_bash_command(command)
+    let warning = child_bash_warning(command, pinned_cwd)
         .or_else(|| crate::bash_parse::unanalyzable_reason(command))?;
-    Some(format!(
-        "Command needs user confirmation that a sub-agent cannot obtain: {warning} \
-         Return this step to the parent agent and let it run the command itself, \
-         where the user can confirm it."
+    Some(crate::warned_policy::needs_confirmation(
+        "a sub-agent",
+        &warning,
+        "Return this step to the parent agent and let it run the command itself, \
+         where the user can confirm it.",
     ))
+}
+
+/// #1231: under a parent that refuses warned commands, the child refuses them
+/// with the parent's own text, so delegating is never a way around it.
+pub(crate) fn child_unattended_refusal(
+    refuse: bool,
+    command: &str,
+    pinned_cwd: Option<&str>,
+) -> Option<String> {
+    refuse
+        .then(|| child_bash_warning(command, pinned_cwd))
+        .flatten()
+        .map(|w| crate::warned_policy::unattended_refusal(&w))
+}
+
+/// #1245: a child is judged in the folder its bash runs in, its pin (a /spawn
+/// worker's folder) or else the process cwd, as `StreamingBashTool` (#1229).
+fn child_bash_warning(command: &str, pinned_cwd: Option<&str>) -> Option<String> {
+    let runs_in = pinned_cwd.map(std::path::PathBuf::from);
+    let runs_in = runs_in.or_else(|| std::env::current_dir().ok());
+    analyze_bash_command_in(command, runs_in.as_deref())
 }
 
 /// A sub-agent child's bash is yoagent's raw `BashTool`, which never sees
@@ -1710,13 +1754,17 @@ impl AgentTool for UserDenyBashTool {
         ctx: yoagent::types::ToolContext,
     ) -> Result<yoagent::types::ToolResult, yoagent::types::ToolError> {
         let command = params.get("command").and_then(|v| v.as_str());
+        let pin = self.pinned_cwd.as_deref();
         let refusal = command.and_then(|c| {
-            child_git_redirection_refusal(self.pinned_cwd.as_deref(), c)
+            child_git_redirection_refusal(pin, c)
                 .or_else(|| hard_deny_refusal(HARD_DENY_PATTERNS, c))
                 .or_else(|| {
                     crate::cd_deny::effective_user_deny_refusal(&self.user_deny, &self.cd_deny, c)
                 })
-                .or_else(|| child_confirm_refusal(self.parent_confirms, c))
+                .or_else(|| child_confirm_refusal(self.parent_confirms, c, pin))
+                .or_else(|| {
+                    child_unattended_refusal(crate::warned_policy::refuses_warned(), c, pin)
+                })
         });
         if let Some(refusal) = refusal {
             return Err(yoagent::types::ToolError::Failed(refusal));
@@ -2037,9 +2085,9 @@ pub(crate) fn build_explore_agent_tool(
 /// doors, one policy, one deaf" shape this repo has already shipped six times,
 /// so the second tool (#881 slice 2) reuses the first's assembly rather than
 /// copying it.
-struct DispatchFlavor {
-    name: &'static str,
-    description: &'static str,
+pub(crate) struct DispatchFlavor {
+    pub(crate) name: &'static str,
+    pub(crate) description: &'static str,
 }
 
 /// The ordinary dispatcher: whatever the parent was allowed to run, one hop
@@ -2176,7 +2224,7 @@ fn dispatch_tool_with_fallback(
     )))
 }
 
-fn sub_agent_tool_for(
+pub(crate) fn sub_agent_tool_for(
     config: &AgentConfig,
     provider_name: &str,
     model: &str,

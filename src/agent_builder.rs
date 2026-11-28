@@ -58,6 +58,7 @@ pub(crate) const BUILTIN_TOOL_NAMES: &[&str] = &[
     "sub_agent",
     "explore_agent",
     "shared_state",
+    "agent",
 ];
 
 /// Pure helper: return the subset of `mcp_tools` whose names collide with any
@@ -780,7 +781,18 @@ pub fn anthropic_preset(model: &str) -> Option<ModelConfig> {
     ensure_bundled_prices();
     // Most-specific first (#1003): `claude-opus-5-5` also starts with
     // `claude-opus-5`, and `cost` is priced from the constructor's own id.
-    let mut config = if model.starts_with("claude-fable-5-1") {
+    // `claude-fable-5-2` or its `-YYYYMMDD` form; a bare prefix would take Fable 5's
+    // own dated ids (`claude-fable-5-20260801`).
+    let mut config = if model == "claude-fable-5-2" || model.starts_with("claude-fable-5-2-") {
+        // #1186: yoagent 0.27.9 has no Fable 5.2 preset or price row. Rates from
+        // platform.claude.com/docs/en/about-claude/pricing (fetched 2026-11-24);
+        // limits (1M window, 128K max out) match Fable 5's preset per models/overview.
+        // Delete this arm when yoagent ships claude_fable_5_2() (yoagent#456).
+        let mut c = ModelConfig::claude_fable_5();
+        let rates = yoagent::provider::CostConfig::new(8.0, 40.0).with_cache_read(0.20);
+        c.cost = Some(rates.with_cache_write(10.0));
+        c
+    } else if model.starts_with("claude-fable-5-1") {
         ModelConfig::claude_fable_5_1()
     } else if model.starts_with("claude-fable-5") {
         ModelConfig::claude_fable_5()
@@ -828,6 +840,13 @@ pub fn openai_preset(model: &str) -> Option<ModelConfig> {
         "gpt-6.1-terra" => Some(ModelConfig::gpt_6_1_terra()),
         _ => None,
     }
+}
+
+/// A `gpt-6…` id (case-insensitive, after any `vendor/` prefix): the family
+/// OpenAI documents as needing Responses for tool calling (#1060).
+fn is_gpt_6_family(model: &str) -> bool {
+    let id = model.rsplit('/').next().unwrap_or(model);
+    id.to_ascii_lowercase().starts_with("gpt-6")
 }
 
 /// `ModelConfig::preset` for the [`VENDOR_PRESET_PROVIDERS`] arms (#1021, #1037),
@@ -975,6 +994,15 @@ pub fn create_model_config(provider: &str, model: &str, base_url: Option<&str>) 
                 config.cost = preset.cost;
                 config.reasoning = preset.reasoning;
                 config.api = preset.api;
+            } else if is_gpt_6_family(model) {
+                // #1060: a GPT-6 id with no preset (gpt-6.2-sol, Codex's
+                // default; future releases) still needs Responses: "tool
+                // calling requires Responses" (OpenAI, Using GPT-6.2). yoagent's
+                // `generic` picks the wire; gpt-5.x / o-series stay on Chat
+                // Completions until their docs are checked (#1060 row 1).
+                if let Some(generic) = ModelConfig::generic("openai", model) {
+                    config = generic;
+                }
             }
             if let Some(url) = base_url {
                 config.base_url = url.to_string();
@@ -1556,6 +1584,13 @@ impl AgentConfig {
                 &hooks,
             ));
 
+            // #1250: named agent files, only when one is dispatchable (src/agent_dispatch.rs).
+            if let Some(t) = crate::agent_dispatch::build_agent_dispatch_tool(self, &shared_state) {
+                tools.push(maybe_hook(
+                    with_session_cap(t, SESSION_TOOL_CALL_CAP),
+                    &hooks,
+                ));
+            }
             tools.push(maybe_hook(
                 Box::new(SharedStateTool::new(shared_state)),
                 &hooks,
@@ -4845,7 +4880,13 @@ ceiling 128000. The provider may reject the request with a 400. Lower max_tokens
         let tools = crate::tools::build_tools(true, &perms, &dirs, 10_000, false, vec![], None);
         let registered: Vec<&str> = tools.iter().map(|t| t.name()).collect();
 
-        for name in ["ask_user", "sub_agent", "explore_agent", "shared_state"] {
+        for name in [
+            "ask_user",
+            "sub_agent",
+            "explore_agent",
+            "shared_state",
+            "agent",
+        ] {
             assert!(
                 BUILTIN_TOOL_NAMES.contains(&name),
                 "'{name}' must stay in BUILTIN_TOOL_NAMES even though build_tools does \
